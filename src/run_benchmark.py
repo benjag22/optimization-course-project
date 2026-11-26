@@ -177,7 +177,7 @@ def model_name(o: Options) -> str:
     return "MILP2"
 
 
-def solve_gurobi(data: MILPData, threads: int, limit: float, mem_gb: float) -> Outcome:
+def solve_gurobi(data: MILPData, threads: int, limit: float, mem_gb: float, disk_gb: float) -> Outcome:
     from gurobipy import GRB
     from src.models.MILP_gurobi import MILPGurobi
 
@@ -215,7 +215,7 @@ def solve_gurobi(data: MILPData, threads: int, limit: float, mem_gb: float) -> O
     return Outcome(elapsed, estado, finite(obj), finite(bound), finite(gap), asignacion)
 
 
-def solve_cplex(data: MILPData, threads: int, limit: float, mem_gb: float) -> Outcome:
+def solve_cplex(data: MILPData, threads: int, limit: float, mem_gb: float, disk_gb: float) -> Outcome:
     from src.models.MILP_cplex import MILPCplex
 
     modelo = MILPCplex(data)
@@ -224,7 +224,9 @@ def solve_cplex(data: MILPData, threads: int, limit: float, mem_gb: float) -> Ou
     c.parameters.timelimit = limit
     c.parameters.mip.tolerances.mipgap = GAP
     c.parameters.mip.tolerances.absmipgap = GAP
-    c.parameters.mip.limits.treememory = mem_gb * 1024  # MB, al superarlo CPLEX termina y devuelve el incumbent
+    c.parameters.workmem = mem_gb * 1024  # MB de arbol en memoria antes de pasar a disco, igual que NodefileStart en Gurobi
+    c.parameters.mip.strategy.file = 3  # nodos a disco comprimidos
+    c.parameters.mip.limits.treememory = (mem_gb + disk_gb) * 1024  # MB, tope total de seguridad
 
     t0 = time.perf_counter()
     sol = c.solve(log_output=False)
@@ -248,18 +250,18 @@ def solve_cplex(data: MILPData, threads: int, limit: float, mem_gb: float) -> Ou
     return Outcome(elapsed, estado, finite(obj), finite(sd.best_bound), finite(gap), asignacion)
 
 
-SOLVERS: dict[str, Callable[[MILPData, int, float, float], Outcome]] = {
+SOLVERS: dict[str, Callable[[MILPData, int, float, float, float], Outcome]] = {
     "gurobi": solve_gurobi,
     "cplex": solve_cplex,
 }
 
 
 def execute(
-    run: Run, inst: Instance, solver: str, threads: int, limit: float, mem_gb: float, bounder: Bounder
+    run: Run, inst: Instance, solver: str, threads: int, limit: float, mem_gb: float, disk_gb: float, bounder: Bounder
 ) -> dict[str, object]:
     bounder.seconds = None
     data = MILPData.from_instance(inst, run.options, bounder)
-    out = SOLVERS[solver](data, threads, limit, mem_gb)
+    out = SOLVERS[solver](data, threads, limit, mem_gb, disk_gb)
 
     row: dict[str, object] = {
         "experimento": run.experimento,
@@ -340,7 +342,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--hilos", type=int, default=8)
     parser.add_argument("--limite", type=float, default=3600.0, help="segundos por corrida")
     parser.add_argument("--memoria-gb", type=float, default=32.0,
-                        help="GB de arbol de busqueda por corrida antes de pasar a disco (Gurobi) o terminar (CPLEX)")
+                        help="GB de arbol de busqueda por corrida en memoria antes de pasar a disco")
+    parser.add_argument("--disco-gb", type=float, default=100.0,
+                        help="GB de arbol en disco por corrida, al superarlo CPLEX termina")
     parser.add_argument("--solver-cotas", choices=("gurobi", "cplex"), default="gurobi",
                         help="solver que calcula las cotas (53), las usan ambos solvers")
     parser.add_argument("--limite-cota", type=float, default=20.0,
@@ -388,7 +392,7 @@ def main(argv: list[str] | None = None) -> None:
     for i, (exp, run, path, solver) in enumerate(pending, 1):
         inst = Instance.from_file(path)
         try:
-            row = execute(run, inst, solver, args.hilos, args.limite, args.memoria_gb, bounder)
+            row = execute(run, inst, solver, args.hilos, args.limite, args.memoria_gb, args.disco_gb, bounder)
         except Exception:
             log = out_path.with_name(f"{out_path.stem}_errores.log")
             log.parent.mkdir(parents=True, exist_ok=True)
