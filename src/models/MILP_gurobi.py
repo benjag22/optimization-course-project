@@ -1,14 +1,15 @@
 """MILP_2 + mejoras de la secc. 4 en Gurobi.
 
 Uso:
-    datos = DatosMilp2.desde(Instance.from_file("data/raw/mtunis"))
-    modelo = Milp2Gurobi(datos)
+    datos = MILPData.from_instance(Instance.from_file("data/A_s101.txt"))
+    modelo = MILPGurobi(datos)
     modelo.model.Params.TimeLimit = 3600
     modelo.model.optimize()
-    assignation = modelo.assignation()   # en índices de la instancia ORIGINAL
+    assignation = modelo.assignation()   # en indices de la instancia ORIGINAL
 """
 import gurobipy as gp
 from gurobipy import GRB
+from src.bounds import RkProblem
 from src.models.MILP import MILPData
 
 class MILPGurobi:
@@ -27,7 +28,7 @@ class MILPGurobi:
         self.x = m.addVars(d.X, vtype=GRB.BINARY, name="x")
         self.t = m.addVars(d.T, lb=0, ub=1, name="t")
         self.s = m.addVars(d.X, lb=0, ub=1, name="s")
-        self.r = m.addVars(d.K, lb=0, ub=1, name="r")
+        self.r = m.addVars(d.K, lb=0, ub=list(d.r_ub), name="r")  # ub k es la cota (53)
         self.z = m.addVars(d.Z, vtype=GRB.BINARY, name="z") if d.Z else None
 
     def _x(self, u: int, k: int) -> gp.LinExpr:
@@ -145,3 +146,43 @@ class MILPGurobi:
             if var.X > 0.5:
                 red[u] = k
         return self.data.reduction.expand(red)
+
+
+def solve_rk_bound(p: RkProblem, threads: int, limit: float) -> float:
+    """Cota superior de r_k (ec. 53) a partir de la cota dual de P_k."""
+    m = gp.Model(f"rk_bound_{p.k}")
+    m.Params.OutputFlag = 0
+    m.Params.Threads = threads
+    m.Params.TimeLimit = limit
+    m.Params.MIPGap = 1e-6
+    m.Params.MIPGapAbs = 1e-6
+
+    nodes = list(p.nodes)
+    pairs = [(u, v) for u, v, _ in p.inner]
+    y = m.addVars(nodes, vtype=GRB.BINARY, name="y")
+    s = m.addVars(nodes, lb=0, ub=1, name="s")
+    t = m.addVars(pairs, lb=0, ub=1, name="t")
+    r = m.addVar(lb=0, ub=1, name="r")
+    m.setObjective(r, GRB.MAXIMIZE)
+
+    m.addConstr(r <= y.sum())
+    m.addConstrs((t[u, v] <= y[u] for u, v in pairs))
+    m.addConstrs((t[u, v] <= y[v] for u, v in pairs))
+    m.addConstrs((t[u, v] >= y[u] + y[v] - 1 for u, v in pairs))
+    m.addConstr(
+        gp.quicksum(p.volume[u] * s[u] for u in nodes)
+        == gp.quicksum(2 * c * t[u, v] for u, v, c in p.inner)
+        + gp.quicksum(2 * p.loops[u] * y[u] for u in nodes)
+    )
+    m.addConstrs((s[u] <= r for u in nodes))
+    m.addConstrs((s[u] <= y[u] for u in nodes))
+    m.addConstrs((s[u] >= r + y[u] - 1 for u in nodes))
+    m.addConstrs((y[u] <= y[nodes[0]] for u in nodes[1:]))  # corte (51)
+
+    m.optimize()
+    try:
+        bound = m.ObjBound
+    except gp.GurobiError:
+        bound = 1.0
+    m.dispose()
+    return min(1.0, bound + 1e-6)

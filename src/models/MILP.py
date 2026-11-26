@@ -1,6 +1,10 @@
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from src.instance import Instance
 from src.preprocess import Reduction, reduce_sheets, without_reducing
+
+# Recibe el grafo reducido y sus auto-lazos y devuelve una cota superior de r_k para cada k (ec. 53)
+BoundsFn = Callable[[Instance, tuple[int, ...]], Sequence[float]]
 
 
 def everyone_can(u: int, w: int, symmetry: bool, neighbors: list[list[int]]) -> bool:
@@ -16,6 +20,7 @@ class Options:
     max_size: int | None = None  # tamaño máximo de cluster activo para el SCP capacitado
     MAX_K: int | None = None  # número máximo de clústeres permitidos
     exact_K: bool = False  # si True y MAX_K != None, fuerza exactamente MAX_K clusters (MILP_3, ec. 57)
+    r_bounds: bool = False  # cotas superiores (53) de r_k, solo valen con el corte (51), exige un bounder
 
 @dataclass(frozen=True, slots=True)
 class MILPData:
@@ -30,6 +35,7 @@ class MILPData:
     cuts_48: tuple[tuple[int, int],...]
     cuts_47: tuple[tuple[int, int, int],...]
     node_weights: tuple[int, ...]
+    r_ub: tuple[float, ...]
     @property
     def instance(self) -> Instance:
         return self.reduction.reduced
@@ -38,13 +44,27 @@ class MILPData:
         return self.reduction.ties
 
     @classmethod
-    def from_instance(cls, original: Instance, options: Options = Options()) -> 'MILPData':
+    def from_instance(
+        cls, original: Instance, options: Options = Options(), bounder: BoundsFn | None = None
+    ) -> 'MILPData':
         if options.min_size is not None and options.min_size < 1:
             raise ValueError("min_size debe ser >= 1")
 
         if options.min_size is not None and options.max_size is not None and options.min_size > options.max_size:
             raise ValueError("min_size no puede ser mayor que max_size")
 
+        # Los teoremas 4.1 y 4.2 suponen que un modulo siempre puede cambiar de cluster, con
+        # K exacto o con tamaños acotados eso falla y el modelo puede quedar infactible
+        restricts_moves = (
+            (options.exact_K and options.MAX_K is not None)
+            or options.min_size is not None
+            or options.max_size is not None
+        )
+        if restricts_moves and (options.preprocess or options.cuts_one_cluster or options.cuts_two_clusters):
+            raise ValueError(
+                "con exact_K, min_size o max_size se deben apagar preprocess, "
+                "cuts_one_cluster y cuts_two_clusters (teoremas 4.1 y 4.2)"
+            )
 
         network = reduce_sheets(original) if options.preprocess else without_reducing(original)
 
@@ -90,6 +110,13 @@ class MILPData:
             if (symmetry and not use_51)
             else ()
         )
+        # Las cotas (53) suponen que el cluster k, si no esta vacio, contiene al nodo k (ec. 51)
+        r_ub = (1.0,) * n_clusters
+        if options.r_bounds and use_51:
+            if bounder is None:
+                raise ValueError("r_bounds exige un bounder (ver src.bounds.Bounder)")
+            r_ub = tuple(min(1.0, b) for b in bounder(instance, network.ties)[:n_clusters])
+
         neighbors = instance.neighbors()
         candidates = [u for u in range(instance.n) if neighbors[u] and network.ties[u] == 0]
 
@@ -108,4 +135,4 @@ class MILPData:
             if options.cuts_two_clusters and everyone_can(u, w, symmetry, neighbors)
         )
 
-        return cls(network, options, K, Z, X, T, s51, s52, c48, c47, weights)
+        return cls(network, options, K, Z, X, T, s51, s52, c48, c47, weights, r_ub)

@@ -41,8 +41,7 @@ class Instance:
         edges = sorted(
             (min(idx[a], idx[b]), max(idx[a], idx[b]), w) for (a, b), w in weight.items()
         )
-        name = path.parent.name if path.name == "Calls.txt" else path.name
-        return cls(name=name, modules=tuple(names), edges=tuple(edges))
+        return cls(name=path.stem, modules=tuple(names), edges=tuple(edges))
 
     @property
     def n(self) -> int:

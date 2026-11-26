@@ -9,8 +9,11 @@ Uso:
     modelo.model.solve()
     assignation = modelo.assignation()   # en indices de la instancia ORIGINAL
 """
+import math
+
 from docplex.mp.model import Model
 from docplex.mp.linear import LinearExpr
+from src.bounds import RkProblem
 from src.models.MILP import MILPData
 
 
@@ -38,7 +41,7 @@ class MILPCplex:
         self.x = m.binary_var_dict(list(d.X), name="x")
         self.t = m.continuous_var_dict(list(d.T), lb=0, ub=1, name="t")
         self.s = m.continuous_var_dict(list(d.X), lb=0, ub=1, name="s")
-        self.r = m.continuous_var_dict(list(d.K), lb=0, ub=1, name="r")
+        self.r = m.continuous_var_dict(list(d.K), lb=0, ub=list(d.r_ub), name="r")  # ub k es la cota (53)
         self.z = m.binary_var_dict(list(d.Z), name="z") if d.Z else None
 
     def _x(self, u: int, k: int) -> LinearExpr:
@@ -151,3 +154,38 @@ class MILPCplex:
             if var.solution_value > 0.5:
                 red[u] = k
         return self.data.reduction.expand(red)
+
+
+def solve_rk_bound(p: RkProblem, threads: int, limit: float) -> float:
+    """Cota superior de r_k (ec. 53) a partir de la cota dual de P_k."""
+    m = Model(name=f"rk_bound_{p.k}")
+    nodes = list(p.nodes)
+    pairs = [(u, v) for u, v, _ in p.inner]
+    y = m.binary_var_dict(nodes, name="y")
+    s = m.continuous_var_dict(nodes, lb=0, ub=1, name="s")
+    t = m.continuous_var_dict(pairs, lb=0, ub=1, name="t")
+    r = m.continuous_var(lb=0, ub=1, name="r")
+    m.maximize(r)
+
+    m.add_constraint(r <= m.sum(y[u] for u in nodes))
+    m.add_constraints(t[u, v] <= y[u] for u, v in pairs)
+    m.add_constraints(t[u, v] <= y[v] for u, v in pairs)
+    m.add_constraints(t[u, v] >= y[u] + y[v] - 1 for u, v in pairs)
+    m.add_constraint(
+        m.sum(p.volume[u] * s[u] for u in nodes)
+        == m.sum(2 * c * t[u, v] for u, v, c in p.inner)
+        + m.sum(2 * p.loops[u] * y[u] for u in nodes)
+    )
+    m.add_constraints(s[u] <= r for u in nodes)
+    m.add_constraints(s[u] <= y[u] for u in nodes)
+    m.add_constraints(s[u] >= r + y[u] - 1 for u in nodes)
+    m.add_constraints(y[u] <= y[nodes[0]] for u in nodes[1:])  # corte (51)
+
+    m.parameters.threads = threads
+    m.parameters.timelimit = limit
+    m.parameters.mip.tolerances.mipgap = 1e-6
+    m.parameters.mip.tolerances.absmipgap = 1e-6
+    m.solve(log_output=False)
+    bound = m.solve_details.best_bound
+    m.end()
+    return min(1.0, bound + 1e-6) if math.isfinite(bound) else 1.0

@@ -7,8 +7,8 @@ Uso (desde la raiz del proyecto):
 
 Experimentos
     0  validacion (optimos conocidos)
-    1  benchmark base, Options() en A-D y cia++ sin cortes (47)
-    2  ablacion, 4 variantes en B y C
+    1  benchmark base, modelo completo con cotas (53) en A-D y estres sin cortes (47)
+    2  ablacion, 5 variantes en B y C
     3  K-SCP, MAX_K 3/4/5 con exact_K en C y cia++
     4  tamaño acotado (L,U) = (4,8) y (5,7) en B y C
 
@@ -26,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.bounds import Bounder
 from src.instance import Instance
 from src.models.MILP import MILPData, Options
 from src.mq import mq
@@ -35,12 +36,13 @@ SEEDS = (101, 202, 303)
 VALIDATION = {"compiler": 1.5065, "lab4": 3.4000, "example6": 12 / 7}
 VALIDATION_TOL = 1e-4  # los optimos de compiler se conocen con 4 decimales
 MQ_TOL = 1e-6
+FULL = Options(r_bounds=True)  # modelo completo del paper, con cotas (53)
 STRESS = ["cia++", "grappa", "incl"]
 
 COLUMNS = [
     "experimento", "instancia", "categoria", "modelo", "config", "solver",
     "n_orig", "m_orig", "n_red", "m_red",
-    "tiempo_seg", "estado", "best_obj", "best_bound", "mip_gap_pct",
+    "tiempo_seg", "tiempo_cotas_seg", "estado", "best_obj", "best_bound", "mip_gap_pct",
     "mq_verificado",
     "num_clusters_activos", "tam_min_cluster", "tam_max_cluster",
 ]
@@ -90,11 +92,11 @@ def category(nombre: str) -> str:
 
 def plan(exp: int) -> list[Run]:
     if exp == 0:
-        return [Run(0, n, "default", Options()) for n in VALIDATION]
+        return [Run(0, n, "completo", FULL) for n in VALIDATION]
     if exp == 1:
-        runs = [Run(1, n, "default", Options()) for n in synthetic("ABCD")]
+        runs = [Run(1, n, "completo", FULL) for n in synthetic("ABCD")]
         for n in STRESS:
-            runs.append(Run(1, n, "sin_cortes_2", Options(cuts_two_clusters=False)))
+            runs.append(Run(1, n, "completo_sin_cortes_2", Options(r_bounds=True, cuts_two_clusters=False)))
         return runs
     if exp == 2:
         variants = {
@@ -104,7 +106,8 @@ def plan(exp: int) -> list[Run]:
                              cuts_one_cluster=False, cuts_two_clusters=False),
             "hojas_simetria": Options(preprocess=True, symmetry=True,
                                       cuts_one_cluster=False, cuts_two_clusters=False),
-            "completo": Options(),
+            "hojas_simetria_cortes": Options(),
+            "completo": FULL,
         }
         return [Run(2, n, cfg, o) for n in synthetic("BC") for cfg, o in variants.items()]
     if exp == 3:
@@ -205,8 +208,11 @@ SOLVERS: dict[str, Callable[[MILPData, int, float], Outcome]] = {
 }
 
 
-def execute(run: Run, inst: Instance, solver: str, threads: int, limit: float) -> dict[str, object]:
-    data = MILPData.from_instance(inst, run.options)
+def execute(
+    run: Run, inst: Instance, solver: str, threads: int, limit: float, bounder: Bounder
+) -> dict[str, object]:
+    bounder.seconds = None
+    data = MILPData.from_instance(inst, run.options, bounder)
     out = SOLVERS[solver](data, threads, limit)
 
     row: dict[str, object] = {
@@ -221,6 +227,7 @@ def execute(run: Run, inst: Instance, solver: str, threads: int, limit: float) -
         "n_red": data.instance.n,
         "m_red": data.instance.m,
         "tiempo_seg": f"{out.tiempo:.3f}",
+        "tiempo_cotas_seg": "" if bounder.seconds is None else f"{bounder.seconds:.3f}",
         "estado": out.estado,
         "best_obj": "" if out.obj is None else f"{out.obj:.6f}",
         "best_bound": "" if out.bound is None else f"{out.bound:.6f}",
@@ -286,6 +293,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--reanudar", action="store_true", help="omite corridas ya registradas")
     parser.add_argument("--hilos", type=int, default=4)
     parser.add_argument("--limite", type=float, default=3600.0, help="segundos por corrida")
+    parser.add_argument("--solver-cotas", choices=("gurobi", "cplex"), default="gurobi",
+                        help="solver que calcula las cotas (53), las usan ambos solvers")
+    parser.add_argument("--limite-cota", type=float, default=20.0,
+                        help="segundos por cada problema P_k de las cotas (53)")
     parser.add_argument("--data", default="data")
     parser.add_argument("--salida", default="results/results.csv")
     args = parser.parse_args(argv)
@@ -293,6 +304,7 @@ def main(argv: list[str] | None = None) -> None:
     data_dir, out_path = Path(args.data), Path(args.salida)
     solvers = ["gurobi", "cplex"] if args.solver == "ambos" else [args.solver]
     done = done_keys(out_path) if args.reanudar else set()
+    bounder = Bounder(args.solver_cotas, args.hilos, args.limite_cota)
 
     pending: list[tuple[int, Run, Path, str]] = []
     for exp in args.experimento:
@@ -312,7 +324,7 @@ def main(argv: list[str] | None = None) -> None:
     t_start = time.perf_counter()
     for i, (exp, run, path, solver) in enumerate(pending, 1):
         inst = Instance.from_file(path)
-        row = execute(run, inst, solver, args.hilos, args.limite)
+        row = execute(run, inst, solver, args.hilos, args.limite, bounder)
         append(out_path, row)
         left = total - i
         avg = (time.perf_counter() - t_start) / i
