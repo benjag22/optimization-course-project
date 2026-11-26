@@ -6,7 +6,8 @@ al nodo k (cortes 50 y 51). Todo lo que queda fuera cae en el cluster 0, que no 
 en r_k, por eso P_k se escribe solo con las variables y_u = x_uk.
 
 Se usa la cota dual del solver, de modo que sigue siendo valida si se agota el tiempo.
-Como z*(P_i) >= z*(P_j) para i < j, cada cota se limita con la anterior.
+No se limita cada cota con la anterior, porque z*(P_i) >= z*(P_j) para i < j es falso
+con el corte (51) (un conjunto valido en P_j puede no contener al nodo i).
 
 Las cotas dependen solo del grafo reducido, asi que se calculan una vez por instancia y
 las usan ambos solvers. Su tiempo se informa aparte en `tiempo_cotas_seg`.
@@ -71,5 +72,5 @@ class Bounder:
         bounds = [1.0]  # z*(P_0) = 1, no ajusta nada
         for k in range(1, inst.n):
             b = solve_rk_bound(rk_problem(inst, ties, k), self.threads, self.limit)
-            bounds.append(min(b, bounds[-1]))
+            bounds.append(b)
         return tuple(bounds), time.perf_counter() - t0

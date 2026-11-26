@@ -6,8 +6,9 @@ readme = "README.md"
 authors = []
 requires-python = ">=3.14"
 dependencies = [
-    "gurobipy>=14.0.0",
+    "cplex>=22.2.0.1",
     "docplex>=2.32.264",
+    "gurobipy>=14.0.0",
 ]
 
 [build-system]

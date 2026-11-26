@@ -147,7 +147,7 @@ class MILPCplex:
 
     # solucion
     def assignation(self) -> list[int]:
-        if not self.model.has_solution:
+        if self.model.solution is None:
             raise RuntimeError("El modelo no tiene solucion entera")
         red = [-1] * self.data.instance.n
         for (u, k), var in self.x.items():
