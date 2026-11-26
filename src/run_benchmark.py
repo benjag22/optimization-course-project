@@ -21,6 +21,7 @@ import math
 import re
 import sys
 import time
+import traceback
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -133,7 +134,7 @@ def model_name(o: Options) -> str:
     return "MILP2"
 
 
-def solve_gurobi(data: MILPData, threads: int, limit: float) -> Outcome:
+def solve_gurobi(data: MILPData, threads: int, limit: float, mem_gb: float) -> Outcome:
     from gurobipy import GRB
     from src.models.MILP_gurobi import MILPGurobi
 
@@ -144,6 +145,7 @@ def solve_gurobi(data: MILPData, threads: int, limit: float) -> Outcome:
     g.Params.TimeLimit = limit
     g.Params.MIPGap = GAP
     g.Params.MIPGapAbs = GAP
+    g.Params.NodefileStart = mem_gb  # GB de nodos en memoria antes de pasar a disco
 
     t0 = time.perf_counter()
     g.optimize()
@@ -170,7 +172,7 @@ def solve_gurobi(data: MILPData, threads: int, limit: float) -> Outcome:
     return Outcome(elapsed, estado, finite(obj), finite(bound), finite(gap), asignacion)
 
 
-def solve_cplex(data: MILPData, threads: int, limit: float) -> Outcome:
+def solve_cplex(data: MILPData, threads: int, limit: float, mem_gb: float) -> Outcome:
     from src.models.MILP_cplex import MILPCplex
 
     modelo = MILPCplex(data)
@@ -179,6 +181,7 @@ def solve_cplex(data: MILPData, threads: int, limit: float) -> Outcome:
     c.parameters.timelimit = limit
     c.parameters.mip.tolerances.mipgap = GAP
     c.parameters.mip.tolerances.absmipgap = GAP
+    c.parameters.mip.limits.treememory = mem_gb * 1024  # MB, al superarlo CPLEX termina y devuelve el incumbent
 
     t0 = time.perf_counter()
     sol = c.solve(log_output=False)
@@ -202,18 +205,18 @@ def solve_cplex(data: MILPData, threads: int, limit: float) -> Outcome:
     return Outcome(elapsed, estado, finite(obj), finite(sd.best_bound), finite(gap), asignacion)
 
 
-SOLVERS: dict[str, Callable[[MILPData, int, float], Outcome]] = {
+SOLVERS: dict[str, Callable[[MILPData, int, float, float], Outcome]] = {
     "gurobi": solve_gurobi,
     "cplex": solve_cplex,
 }
 
 
 def execute(
-    run: Run, inst: Instance, solver: str, threads: int, limit: float, bounder: Bounder
+    run: Run, inst: Instance, solver: str, threads: int, limit: float, mem_gb: float, bounder: Bounder
 ) -> dict[str, object]:
     bounder.seconds = None
     data = MILPData.from_instance(inst, run.options, bounder)
-    out = SOLVERS[solver](data, threads, limit)
+    out = SOLVERS[solver](data, threads, limit, mem_gb)
 
     row: dict[str, object] = {
         "experimento": run.experimento,
@@ -291,8 +294,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--solver", choices=("gurobi", "cplex", "ambos"), default="ambos")
     parser.add_argument("--instancias", nargs="+", help="nombres sin extension, ej. A_s101")
     parser.add_argument("--reanudar", action="store_true", help="omite corridas ya registradas")
-    parser.add_argument("--hilos", type=int, default=4)
+    parser.add_argument("--hilos", type=int, default=8)
     parser.add_argument("--limite", type=float, default=3600.0, help="segundos por corrida")
+    parser.add_argument("--memoria-gb", type=float, default=32.0,
+                        help="GB de arbol de busqueda por corrida antes de pasar a disco (Gurobi) o terminar (CPLEX)")
     parser.add_argument("--solver-cotas", choices=("gurobi", "cplex"), default="gurobi",
                         help="solver que calcula las cotas (53), las usan ambos solvers")
     parser.add_argument("--limite-cota", type=float, default=20.0,
@@ -324,7 +329,16 @@ def main(argv: list[str] | None = None) -> None:
     t_start = time.perf_counter()
     for i, (exp, run, path, solver) in enumerate(pending, 1):
         inst = Instance.from_file(path)
-        row = execute(run, inst, solver, args.hilos, args.limite, bounder)
+        try:
+            row = execute(run, inst, solver, args.hilos, args.limite, args.memoria_gb, bounder)
+        except Exception:
+            log = out_path.with_name("errores.log")
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a", encoding="utf-8") as f:
+                f.write(f"exp{exp} {run.nombre} {run.config} {solver}\n{traceback.format_exc()}\n")
+            print(f"ERROR exp{exp} {run.nombre} {run.config} {solver}, detalle en {log}",
+                  file=sys.stderr, flush=True)
+            continue
         append(out_path, row)
         left = total - i
         avg = (time.perf_counter() - t_start) / i
