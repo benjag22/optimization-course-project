@@ -35,6 +35,7 @@ SEEDS = (101, 202, 303)
 VALIDATION = {"compiler": 1.5065, "lab4": 3.4000, "example6": 12 / 7}
 VALIDATION_TOL = 1e-4  # los optimos de compiler se conocen con 4 decimales
 MQ_TOL = 1e-6
+STRESS = ["cia++", "grappa", "incl"]
 
 COLUMNS = [
     "experimento", "instancia", "categoria", "modelo", "config", "solver",
@@ -92,7 +93,8 @@ def plan(exp: int) -> list[Run]:
         return [Run(0, n, "default", Options()) for n in VALIDATION]
     if exp == 1:
         runs = [Run(1, n, "default", Options()) for n in synthetic("ABCD")]
-        runs.append(Run(1, "cia++", "sin_cortes_2", Options(cuts_two_clusters=False)))
+        for n in STRESS:
+            runs.append(Run(1, n, "sin_cortes_2", Options(cuts_two_clusters=False)))
         return runs
     if exp == 2:
         variants = {
@@ -109,7 +111,7 @@ def plan(exp: int) -> list[Run]:
         return [
             Run(3, n, f"K{k}_exacto", safe_options(Options(MAX_K=k, exact_K=True)))
             for k in (3, 4, 5)
-            for n in synthetic("C") + ["cia++"]
+            for n in synthetic("C") + STRESS
         ]
     if exp == 4:
         return [
