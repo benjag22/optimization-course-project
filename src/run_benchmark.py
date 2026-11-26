@@ -4,20 +4,26 @@ Uso (desde la raiz del proyecto):
     python -m src.run_benchmark --experimento 0 --solver ambos
     python -m src.run_benchmark --experimento 1 2 3 4 --solver ambos --reanudar
     python -m src.run_benchmark --experimento 1 --solver gurobi --instancias A_s101 B_s202
+    python -m src.run_benchmark --experimento 1 2 3 4 --reanudar --fragmento 0/4 --cpus 0-7 --salida results/f0.csv
 
 Experimentos
     0  validacion (optimos conocidos)
     1  benchmark base, modelo completo con cotas (53) en A-D y estres sin cortes (47)
-    2  ablacion, 5 variantes en B y C
+    2  ablacion en B y C, `hojas` se omite si la instancia no tiene hojas
     3  K-SCP, MAX_K 3/4/5 con exact_K en C y cia++
     4  tamaño acotado (L,U) = (4,8) y (5,7) en B y C
 
 Cada corrida agrega una fila a results/results.csv.
+
+Con --fragmento I/N este proceso ejecuta solo la parte I (de 0 a N-1) del plan, y con --cpus
+se fija a esos CPUs. Todos los fragmentos deben recibir los mismos --experimento e --instancias.
+Ambos solvers de una misma instancia y configuracion quedan en el mismo fragmento.
 """
 import argparse
 import csv
 import dataclasses
 import math
+import os
 import re
 import sys
 import time
@@ -31,12 +37,13 @@ from src.bounds import Bounder
 from src.instance import Instance
 from src.models.MILP import MILPData, Options
 from src.mq import mq
+from src.preprocess import reduce_sheets
 
 GAP = 1e-6  # MIPGap relativo y absoluto, igual en ambos solvers
 SEEDS = (101, 202, 303)
 VALIDATION = {"compiler": 1.5065, "lab4": 3.4000, "example6": 12 / 7}
 VALIDATION_TOL = 1e-4  # los optimos de compiler se conocen con 4 decimales
-MQ_TOL = 1e-6
+MQ_TOL = 1e-5  # CPLEX tolera 1e-5 de integralidad, con 1e-6 el aviso salta por ruido numerico
 FULL = Options(r_bounds=True)  # modelo completo del paper, con cotas (53)
 STRESS = ["cia++", "grappa", "incl"]
 
@@ -124,6 +131,42 @@ def plan(exp: int) -> list[Run]:
             for n in synthetic("BC")
         ]
     raise ValueError(f"experimento invalido {exp}")
+
+
+def parse_cpus(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in text.split(","):
+        lo, _, hi = part.partition("-")
+        cpus.update(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def parse_fragment(text: str) -> tuple[int, int]:
+    i, _, n = text.partition("/")
+    idx, total = int(i), int(n)
+    if not 0 <= idx < total:
+        raise ValueError(f"fragmento invalido {text}")
+    return idx, total
+
+
+def cost(exp: int, run: Run) -> float:
+    """Costo relativo estimado, solo para repartir las corridas entre fragmentos."""
+    if exp == 0 or category(run.nombre) in ("validacion", "A"):
+        return 0.05
+    if exp == 3 and run.nombre == "cia++":
+        return 0.05
+    return 1.0
+
+
+def assign(items: list[tuple[int, Run]], total: int) -> list[int]:
+    """Reparto deterministico, la corrida mas cara va al fragmento menos cargado."""
+    load = [0.0] * total
+    owner = [0] * len(items)
+    for i in sorted(range(len(items)), key=lambda i: (-cost(*items[i]), i)):
+        s = min(range(total), key=lambda s: (load[s], s))
+        owner[i] = s
+        load[s] += cost(*items[i])
+    return owner
 
 
 def model_name(o: Options) -> str:
@@ -302,6 +345,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="solver que calcula las cotas (53), las usan ambos solvers")
     parser.add_argument("--limite-cota", type=float, default=20.0,
                         help="segundos por cada problema P_k de las cotas (53)")
+    parser.add_argument("--fragmento", default="0/1", help="I/N, ejecuta solo la parte I de N del plan")
+    parser.add_argument("--cpus", help="CPUs a los que se fija el proceso, ej. 0-7 o 0-3,8-11")
     parser.add_argument("--data", default="data")
     parser.add_argument("--salida", default="results/results.csv")
     args = parser.parse_args(argv)
@@ -309,9 +354,12 @@ def main(argv: list[str] | None = None) -> None:
     data_dir, out_path = Path(args.data), Path(args.salida)
     solvers = ["gurobi", "cplex"] if args.solver == "ambos" else [args.solver]
     done = done_keys(out_path) if args.reanudar else set()
+    frag, n_frag = parse_fragment(args.fragmento)
+    if args.cpus:
+        os.sched_setaffinity(0, parse_cpus(args.cpus))
     bounder = Bounder(args.solver_cotas, args.hilos, args.limite_cota)
 
-    pending: list[tuple[int, Run, Path, str]] = []
+    selected: list[tuple[int, Run, Path]] = []
     for exp in args.experimento:
         for run in plan(exp):
             if args.instancias and run.nombre not in args.instancias:
@@ -320,10 +368,20 @@ def main(argv: list[str] | None = None) -> None:
             if not path.exists():
                 print(f"OMITIDA {run.nombre}: no existe {path}", file=sys.stderr)
                 continue
-            for solver in solvers:
-                if (str(exp), run.nombre, run.config, solver) in done:
-                    continue
-                pending.append((exp, run, path, solver))
+            # sin hojas el modelo `hojas` es identico a `puro`, el analisis reutiliza `puro`
+            if exp == 2 and run.config == "hojas" and not reduce_sheets(Instance.from_file(path)).sheets:
+                continue
+            selected.append((exp, run, path))
+
+    owners = assign([(exp, run) for exp, run, _ in selected], n_frag)
+    pending: list[tuple[int, Run, Path, str]] = []
+    for (exp, run, path), owner in zip(selected, owners):
+        if owner != frag:
+            continue
+        for solver in solvers:
+            if (str(exp), run.nombre, run.config, solver) in done:
+                continue
+            pending.append((exp, run, path, solver))
 
     total = len(pending)
     t_start = time.perf_counter()
@@ -332,7 +390,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             row = execute(run, inst, solver, args.hilos, args.limite, args.memoria_gb, bounder)
         except Exception:
-            log = out_path.with_name("errores.log")
+            log = out_path.with_name(f"{out_path.stem}_errores.log")
             log.parent.mkdir(parents=True, exist_ok=True)
             with log.open("a", encoding="utf-8") as f:
                 f.write(f"exp{exp} {run.nombre} {run.config} {solver}\n{traceback.format_exc()}\n")

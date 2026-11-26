@@ -32,7 +32,8 @@ Opciones del runner
 - `--solver` gurobi, cplex o ambos.
 - `--instancias` filtra por nombre sin extension, por ejemplo `A_s101 cia++`.
 - `--reanudar` omite las corridas que ya estan en el CSV.
-- `--hilos` (4 por defecto) y `--limite` en segundos (3600 por defecto).
+- `--fragmento I/N` y `--cpus` ejecutan solo la parte I de N del plan, fijando el proceso a esos CPUs. Cada fragmento escribe su propio `--salida`, y `analyze_results --entrada` acepta varios CSV.
+- `--hilos` (8 por defecto) y `--limite` en segundos (3600 por defecto).
 - `--solver-cotas` (gurobi por defecto) y `--limite-cota` (20 s por defecto) controlan el calculo de las cotas (53).
 
 ## Experimentos
@@ -41,7 +42,7 @@ Opciones del runner
 |---|---|---|
 | 0 | Validacion con optimos conocidos | modelo completo |
 | 1 | Benchmark base en A-D y estres | modelo completo, estres sin cortes (47) |
-| 2 | Ablacion en B y C | puro, hojas, hojas_simetria, hojas_simetria_cortes, completo |
+| 2 | Ablacion en B y C | puro, hojas, hojas_simetria, hojas_simetria_cortes, completo. `hojas` se omite si la instancia no tiene hojas (es igual a `puro`), `analyze_results` lo reincorpora |
 | 3 | K-SCP con K en 3, 4 y 5 en C y estres | MILP3, sin preprocesamiento ni cortes de vecindad |
 | 4 | Tamaño de cluster (4,8) y (5,7) en B y C | C-MILP2, sin preprocesamiento ni cortes de vecindad |
 
@@ -49,7 +50,7 @@ Opciones del runner
 
 ## Reglas de comparacion
 
-- MIPGap relativo y absoluto de 1e-6 en ambos solvers, mismos hilos, corridas secuenciales.
+- MIPGap relativo y absoluto de 1e-6 en ambos solvers, mismos hilos. Con fragmentos, cada proceso usa CPUs propios y ambos solvers de una instancia corren en el mismo fragmento.
 - `tiempo_seg` es de reloj de pared y mide solo la resolucion. El calculo de las cotas (53) y la construccion del modelo quedan fuera, y las cotas se informan en `tiempo_cotas_seg`.
 - Toda solucion se recalcula con `mq()` y se avisa si difiere del objetivo en mas de 1e-6.
 - Con `exact_K`, `min_size` o `max_size` hay que apagar `preprocess`, `cuts_one_cluster` y `cuts_two_clusters`, porque los teoremas 4.1 y 4.2 dejan de valer. `MILPData.from_instance` lanza `ValueError` si no se hace, y el runner los apaga con `safe_options`.

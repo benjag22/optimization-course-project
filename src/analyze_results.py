@@ -1,7 +1,9 @@
 """Resume results/results.csv en tablas markdown para las diapositivas.
 
 Uso (desde la raiz del proyecto)
-    python -m src.analyze_results [--entrada results/results.csv] [--salida results/resumen.md]
+    python -m src.analyze_results [--entrada results/f0.csv results/f1.csv ...] [--salida results/resumen.md]
+
+Exp 2 no repite `hojas` en instancias sin hojas, se toma de `puro`.
 
 Tablas
     1  resumen por experimento, categoria, configuracion y solver
@@ -46,6 +48,22 @@ def table(header: list[str], rows: list[list[str]]) -> str:
 def read(path: Path) -> list[dict[str, str]]:
     with path.open(encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))
+
+
+def reuse(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    exp1 = {(r["instancia"], r["solver"]): r
+            for r in rows if r["experimento"] == "1" and r["config"] == "completo"}
+    have = {(r["experimento"], r["instancia"], r["config"], r["solver"]) for r in rows}
+    extra: list[dict[str, str]] = []
+    for r in rows:
+        if r["experimento"] == "1" and r["config"] == "completo" and r["categoria"] in ("B", "C"):
+            if ("2", r["instancia"], "completo", r["solver"]) not in have:
+                extra.append({**r, "experimento": "2"})
+        if r["experimento"] == "2" and r["config"] == "puro":
+            ref = exp1.get((r["instancia"], r["solver"]))
+            if ref and ref["n_red"] == ref["n_orig"] and ("2", r["instancia"], "hojas", r["solver"]) not in have:
+                extra.append({**r, "config": "hojas"})
+    return rows + extra
 
 
 def summary(rows: list[dict[str, str]]) -> str:
@@ -138,16 +156,17 @@ def winners(rows: list[dict[str, str]]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--entrada", default="results/results.csv")
+    parser.add_argument("--entrada", nargs="+", default=["results/results.csv"])
     parser.add_argument("--salida", help="archivo markdown donde guardar las tablas")
     args = parser.parse_args()
 
-    path = Path(args.entrada)
-    if not path.exists():
-        sys.exit(f"no existe {path}")
-    rows = read(path)
+    paths = [Path(p) for p in args.entrada]
+    for path in paths:
+        if not path.exists():
+            sys.exit(f"no existe {path}")
+    rows = reuse([r for path in paths for r in read(path)])
     if not rows:
-        sys.exit(f"{path} no tiene corridas")
+        sys.exit("no hay corridas")
 
     text = "\n\n".join([
         "## Resumen por categoria y solver\n\n" + summary(rows),
